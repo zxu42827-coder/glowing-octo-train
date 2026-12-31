@@ -106,15 +106,15 @@
         <div class="header-box">
             <h1>📚 PDF 題庫自動解析刷題系統</h1>
             <div class="format-guide">
-                <strong>💡 支援跨頁無縫銜接、單選與多選題自動辨識：</strong><br>
+                <strong>💡 支援電腦與 iPhone / iPad Safari、跨頁無縫銜接、單選與多選題：</strong><br>
                 • <strong>單選題</strong>：如 <code>1. (B) 題目...</code> 或 <code>【B】</code>，點擊選項立即批改<br>
                 • <strong>多選題</strong>：如 <code>165. (A, C, D) 題目...</code> 或 <code>(ACD)</code>，可複選多個選項後按「確認送出答案」批改<br>
-                • <strong>跨頁自動清理</strong>：自動忽略跨頁時的頁碼、版權宣告與試卷標題，保持 A、B、C、D 選項乾淨連貫
+                • <strong>iOS 完整相容</strong>：內建 iOS Safari 專屬讀檔與免 Worker 解析相容模式，避免手機端讀取失敗
             </div>
             <div class="grid-row">
                 <div class="input-group">
                     <label for="pdfFile">1. 上傳 PDF 題庫檔案：</label>
-                    <input type="file" id="pdfFile" accept="application/pdf">
+                    <input type="file" id="pdfFile" accept=".pdf,application/pdf">
                 </div>
                 <div class="input-group">
                     <label for="questionCount">2. 顯示題數（留空 = 全部）：</label>
@@ -246,9 +246,29 @@
 
         libsReadyPromise = initLibraries();
 
+        // 相容 iOS Safari 的檔案 ArrayBuffer 讀取函式
+        function readFileAsArrayBuffer(file) {
+            if (file.arrayBuffer) {
+                return file.arrayBuffer().catch(() => {
+                    return new Promise((resolve, reject) => {
+                        const reader = new FileReader();
+                        reader.onload = () => resolve(reader.result);
+                        reader.onerror = () => reject(reader.error || new Error("iOS 檔案讀取失敗，請確認檔案已下載至本機「檔案」App 中。"));
+                        reader.readAsArrayBuffer(file);
+                    });
+                });
+            }
+            return new Promise((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onload = () => resolve(reader.result);
+                reader.onerror = () => reject(reader.error || new Error("檔案讀取失敗"));
+                reader.readAsArrayBuffer(file);
+            });
+        }
+
         async function handleGoogleLogin() {
             if (window.location.protocol === 'file:') {
-                alert("⚠️ 目前是直接雙擊本機檔案 (file://) 開啟網頁！\n\nGoogle 安全性政策規定，Google 登入必須在網址環境（例如 GitHub Pages 的 https://...）才能彈出登入視窗。\n\n不登入依然可以直接點擊下方「讀取 PDF」使用刷題功能！");
+                alert("⚠️ 目前是直接開啟本機檔案 (file://)！\n\nGoogle 安全性政策規定，Google 登入必須在網址環境（例如 GitHub Pages 的 https://...）才能彈出登入視窗。\n\n不登入依然可以直接點擊下方「讀取 PDF」使用刷題功能！");
                 return;
             }
             if (!auth) {
@@ -371,28 +391,18 @@
             return unique.join("");
         }
 
-        // 判斷是否為頁首 / 頁尾雜訊行（跨頁時中間的格式直接忽略）
         function isNoiseLine(line) {
             if (!line) return true;
             const trimmed = line.trim();
             if (!trimmed) return true;
-
-            // 純頁碼或「第 X 頁」、「Page X」、「1 / 25」
             if (/^(?:第\s*\d+\s*頁|共\s*\d+\s*頁|Page\s*\d+|\d+\s*\/\s*\d+|\d{1,3})$/i.test(trimmed)) return true;
-
-            // 版權宣告（例如：「2 中華民國全國商業總會 版權所有」或「版權所有」）
             if (/版權所有|中華民國全國商業總會/.test(trimmed)) return true;
-
-            // 試卷頁首標題（例如：「BMC 商業管理職能認證體系 <BMCB 商業管理基礎知能-模擬試題>」）
             if (/商業管理職能認證體系|模擬試題\s*>?$/.test(trimmed) || /^<.*模擬試題>/.test(trimmed) || /^BMC$/i.test(trimmed)) return true;
-
-            // 題型大標題
             if (/^(?:單選題|複選題|多選題|是非題|選擇題)\s*[:：]?$/.test(trimmed)) return true;
-
             return false;
         }
 
-        // 1. 強化版 PDF 文字提取：依座標排序同行文字，並過濾每頁頁首頁尾與單獨頁碼
+        // 1. 強化版 PDF 文字提取：加入 iOS Safari 相容模式（主執行緒穩定解析 + CMap 字型支援）
         async function extractLinesFromPDF(file) {
             if (libsReadyPromise) {
                 await libsReadyPromise;
@@ -400,15 +410,35 @@
             if (typeof pdfjsLib === 'undefined') {
                 throw new Error("PDF 解析元件 (pdf.js) 載入失敗，請確認網路連線正常後重新整理頁面。");
             }
-            const arrayBuffer = await file.arrayBuffer();
-            const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+
+            const arrayBuffer = await readFileAsArrayBuffer(file);
+            if (!arrayBuffer || arrayBuffer.byteLength === 0) {
+                throw new Error("讀取到的 PDF 檔案內容為空（若檔案存在 iCloud 雲端，請先點選下載到手機本機再上傳）。");
+            }
+
+            const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+            const docOptions = {
+                data: new Uint8Array(arrayBuffer),
+                cMapUrl: 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/cmaps/',
+                cMapPacked: true,
+                standardFontDataUrl: 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/standard_fonts/',
+                // iOS Safari 記憶體與跨域 Worker 限制較嚴格，關閉 Worker 改用主執行緒穩定解析
+                disableWorker: isIOS
+            };
+
+            let pdf;
+            try {
+                pdf = await pdfjsLib.getDocument(docOptions).promise;
+            } catch (firstErr) {
+                // 若預設 Worker 模式失敗，自動降級為免 Worker 相容模式重試
+                pdf = await pdfjsLib.getDocument({ ...docOptions, disableWorker: true }).promise;
+            }
+
             let allLines = [];
 
             for (let p = 1; p <= pdf.numPages; p++) {
                 const page = await pdf.getPage(p);
-                const viewport = page.getViewport({ scale: 1.0 });
-                const pageHeight = viewport.height || 842;
-                const textContent = await page.getTextContent();
+                const textContent = await page.getTextContent({ includeMarkedContent: false });
                 const rows = [];
 
                 for (const item of textContent.items) {
@@ -416,7 +446,6 @@
                     const x = item.transform[4];
                     const y = item.transform[5];
 
-                    // 過濾位於頁面最底部邊界（頁碼與版權列，通常 y < 48）的雜訊文字
                     if (y < 48 && (/版權所有|商業總會/.test(item.str) || /^\d{1,3}$/.test(item.str.trim()))) {
                         continue;
                     }
@@ -453,7 +482,6 @@
                     }
 
                     const cleaned = lineStr.replace(/\s+/g, " ").trim();
-                    // 遇到頁首、頁尾、頁碼等雜訊行直接略過，讓跨頁的選項 A 與選項 B 無縫接軌
                     if (cleaned && !isNoiseLine(cleaned)) {
                         allLines.push(cleaned);
                     }
@@ -462,7 +490,6 @@
             return allLines;
         }
 
-        // 2. 強化版題目解析引擎：支援跨頁無縫選項銜接、單選與多選題
         function parseQuestionsFromLines(lines, defaultTopic) {
             const ansToken = "([A-Ea-e1-5OoXx是否](?:\\s*[,，、/\\s]\\s*[A-Ea-e1-5OoXx是否])*)";
 
@@ -566,14 +593,12 @@
                 let fullText = block.lines.join("\n").trim();
                 let topic = defaultTopic;
 
-                // 1. 檢查開頭是否為單選或多選答案標記
                 const leadingBracketAns = fullText.match(leadingBracketRegex);
                 if (leadingBracketAns) {
                     if (!block.answer) block.answer = normalizeAnswer(leadingBracketAns[1]);
                     fullText = leadingBracketAns[2].trim();
                 }
 
-                // 2. 檢查是否為【主題】或 [主題]
                 const topicMatch = fullText.match(/^(?:【([^】]+)】|\[([^\]]+)\])\s*(.*)$/s);
                 if (topicMatch) {
                     const candidateTopic = (topicMatch[1] || topicMatch[2]).trim();
@@ -586,7 +611,6 @@
                     }
                 }
 
-                // 3. 檢查題幹內任何位置的 (A, C, D) 或 【B】 答案標記
                 if (!block.answer) {
                     const anyBracketAns = fullText.match(anyBracketRegex);
                     if (anyBracketAns) {
@@ -595,7 +619,6 @@
                     }
                 }
 
-                // 4. 檢查 (答案: A, C) 格式
                 if (!block.answer) {
                     const inlineAns = fullText.match(inlineAnsRegex);
                     if (inlineAns) {
@@ -604,12 +627,10 @@
                     }
                 }
 
-                // 5. 對照文末解答表
                 if (!block.answer && answerKeyMap[String(block.id)]) {
                     block.answer = answerKeyMap[String(block.id)];
                 }
 
-                // 6. 依序搜尋連續的選項 A -> B -> C -> D (忽略跨頁中間已濾除的頁首頁尾)
                 const alphaOptRegex = /(?:^|\s|\n)[\(\[（【]?([A-Ea-e])[\)\]）】\.、．]\s*/g;
                 const alphaMatches = [...fullText.matchAll(alphaOptRegex)];
                 let optIndices = [];
@@ -654,7 +675,6 @@
                     for (let i = 0; i < optIndices.length; i++) {
                         const start = optIndices[i].index + optIndices[i][0].length;
                         const end = (i < optIndices.length - 1) ? optIndices[i + 1].index : fullText.length;
-                        // 過濾跨頁斷行時殘留的單純數字頁碼行
                         let optLines = fullText.substring(start, end).split("\n").map(s => s.trim()).filter(s => s && !isNoiseLine(s));
                         let optBody = optLines.join(" ").replace(/\s+/g, " ").trim();
 
@@ -750,7 +770,7 @@
             const quizContainer = document.getElementById('quizContainer');
             const statsBar = document.getElementById('statsBar');
 
-            if (fileInput.files.length === 0) {
+            if (!fileInput.files || fileInput.files.length === 0) {
                 alert("請先選擇一個 PDF 檔案！");
                 return;
             }
@@ -769,12 +789,12 @@
             quizContainer.innerHTML = "";
             statsBar.style.display = "none";
             diagBox.style.display = "none";
-            statusDiv.innerText = "⏳ 正在讀取並解析 PDF 題庫...";
+            statusDiv.innerText = "⏳ 正在讀取並解析 PDF 題庫（手機首次載入約需 2～5 秒）...";
 
             try {
                 const lines = await extractLinesFromPDF(file);
                 if (lines.length === 0) {
-                    throw new Error("PDF 內讀取不到任何文字（可能是純圖片掃描檔）。");
+                    throw new Error("PDF 內讀取不到任何文字！\n👉 若你在 iPhone 使用「列印 → 存成 PDF」或「掃描文件」，iOS 會把頁面轉成純圖片而沒有文字層。請改用原本電腦下載的原始 PDF 檔案，或確認 PDF 內的文字可以長按選取複製。");
                 }
 
                 const result = parseQuestionsFromLines(lines, currentFileName);
