@@ -67,7 +67,7 @@
         .submit-multi-btn:hover:not(:disabled) { background-color: #6a1b9a; }
         .submit-multi-btn:disabled { background-color: #95a5a6; cursor: default; }
         .explanation-box { display: none; margin-top: 15px; padding: 14px; background-color: #eef5f9; border-left: 4px solid #3498db; border-radius: 4px; font-size: 15px; line-height: 1.6; color: #2c3e50; white-space: pre-wrap; }
-        #status { margin-top: 12px; font-weight: bold; color: #e67e22; line-height: 1.5; }
+        #status { margin-top: 12px; font-weight: bold; color: #e67e22; line-height: 1.5; white-space: pre-line; }
         .diag-box { display: none; margin-top: 12px; padding: 12px 15px; background: #fff8e6; border: 1px solid #f39c12; border-radius: 6px; font-size: 13px; color: #7f6000; }
         .diag-box summary { cursor: pointer; font-weight: bold; color: #d35400; }
         .diag-detail { margin-top: 8px; max-height: 220px; overflow-y: auto; background: #fff; padding: 10px; border-radius: 4px; border: 1px solid #eee; font-family: monospace; white-space: pre-wrap; color: #333; }
@@ -106,15 +106,15 @@
         <div class="header-box">
             <h1>📚 PDF 題庫自動解析刷題系統</h1>
             <div class="format-guide">
-                <strong>💡 支援電腦與 iPhone / iPad Safari、跨頁無縫銜接、單選與多選題：</strong><br>
+                <strong>💡 支援電腦與 iPhone / iPad Safari、純圖片 PDF 自動 OCR 辨識、單選與多選題：</strong><br>
                 • <strong>單選題</strong>：如 <code>1. (B) 題目...</code> 或 <code>【B】</code>，點擊選項立即批改<br>
                 • <strong>多選題</strong>：如 <code>165. (A, C, D) 題目...</code> 或 <code>(ACD)</code>，可複選多個選項後按「確認送出答案」批改<br>
-                • <strong>iOS 完整相容</strong>：內建 iOS Safari 專屬讀檔與免 Worker 解析相容模式，避免手機端讀取失敗
+                • <strong>iOS 轉存／圖片檔自動辨識</strong>：支援 <code>.pdf.pdf</code> 雙副檔名選取，若遇到 iOS 列印轉成的純圖片 PDF，會自動啟動文字辨識（OCR）讀取題目
             </div>
             <div class="grid-row">
                 <div class="input-group">
-                    <label for="pdfFile">1. 上傳 PDF 題庫檔案：</label>
-                    <input type="file" id="pdfFile" accept=".pdf,application/pdf">
+                    <label for="pdfFileInput">1. 上傳 PDF 題庫檔案：</label>
+                    <input type="file" id="pdfFileInput" accept="application/pdf,.pdf,*/*" />
                 </div>
                 <div class="input-group">
                     <label for="questionCount">2. 顯示題數（留空 = 全部）：</label>
@@ -246,7 +246,6 @@
 
         libsReadyPromise = initLibraries();
 
-        // 相容 iOS Safari 的檔案 ArrayBuffer 讀取函式
         function readFileAsArrayBuffer(file) {
             if (file.arrayBuffer) {
                 return file.arrayBuffer().catch(() => {
@@ -383,6 +382,16 @@
             }
         }
 
+        function normalizeFullWidthChars(str) {
+            return str.replace(/[\uff01-\uff5e]/g, ch => {
+                const code = ch.charCodeAt(0) - 0xfee0;
+                if ((code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 46 || code === 58 || code === 44) {
+                    return String.fromCharCode(code);
+                }
+                return ch;
+            });
+        }
+
         function normalizeAnswer(rawAns) {
             if (!rawAns) return "";
             const letters = rawAns.toUpperCase().replace(/[^A-E1-5OX是否]/g, "").split("");
@@ -402,8 +411,54 @@
             return false;
         }
 
-        // 1. 強化版 PDF 文字提取：加入 iOS Safari 相容模式（主執行緒穩定解析 + CMap 字型支援）
-        async function extractLinesFromPDF(file) {
+        // 當 PDF 為純圖片格式（例如 iOS 分享選單轉存的 .pdf.pdf）時，自動渲染頁面並進行 OCR 文字辨識
+        async function extractLinesWithOCR(pdf, statusDiv) {
+            statusDiv.innerText = "🔍 偵測到此 PDF 為純圖片格式（iOS 轉存或掃描檔），正在啟動自動 OCR 文字辨識引擎...";
+            if (typeof Tesseract === 'undefined') {
+                const ocrLoaded = await loadExternalScript("https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js");
+                if (!ocrLoaded || typeof Tesseract === 'undefined') {
+                    throw new Error("無法載入 OCR 文字辨識元件，請檢查網路連線後再試一次。");
+                }
+            }
+
+            const worker = await Tesseract.createWorker('chi_tra+eng');
+            let ocrLines = [];
+
+            try {
+                for (let p = 1; p <= pdf.numPages; p++) {
+                    statusDiv.innerText = `⏳ 正在辨識純圖片 PDF 文字：第 ${p} / ${pdf.numPages} 頁（請保持畫面開啟）...`;
+                    const page = await pdf.getPage(p);
+                    const viewport = page.getViewport({ scale: 2.0 });
+                    const canvas = document.createElement('canvas');
+                    const ctx = canvas.getContext('2d');
+                    canvas.width = viewport.width;
+                    canvas.height = viewport.height;
+
+                    await page.render({ canvasContext: ctx, viewport: viewport }).promise;
+                    const { data: { text } } = await worker.recognize(canvas);
+
+                    canvas.width = 0;
+                    canvas.height = 0;
+
+                    if (text) {
+                        const rawLines = text.split(/\r?\n/);
+                        for (const rawLine of rawLines) {
+                            const cleaned = normalizeFullWidthChars(rawLine).replace(/\s+/g, " ").trim();
+                            if (cleaned && !isNoiseLine(cleaned)) {
+                                ocrLines.push(cleaned);
+                            }
+                        }
+                    }
+                }
+            } finally {
+                await worker.terminate();
+            }
+
+            return ocrLines;
+        }
+
+        // 1. 強化版 PDF 文字提取：優先讀取文字層，若無文字層（如 iOS 轉存純圖 PDF）則自動轉入 OCR 辨識
+        async function extractLinesFromPDF(file, statusDiv) {
             if (libsReadyPromise) {
                 await libsReadyPromise;
             }
@@ -422,7 +477,6 @@
                 cMapUrl: 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/cmaps/',
                 cMapPacked: true,
                 standardFontDataUrl: 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/standard_fonts/',
-                // iOS Safari 記憶體與跨域 Worker 限制較嚴格，關閉 Worker 改用主執行緒穩定解析
                 disableWorker: isIOS
             };
 
@@ -430,7 +484,6 @@
             try {
                 pdf = await pdfjsLib.getDocument(docOptions).promise;
             } catch (firstErr) {
-                // 若預設 Worker 模式失敗，自動降級為免 Worker 相容模式重試
                 pdf = await pdfjsLib.getDocument({ ...docOptions, disableWorker: true }).promise;
             }
 
@@ -466,13 +519,7 @@
                     let prevEndX = null;
 
                     for (const item of row.items) {
-                        const normalized = item.str.replace(/[\uff01-\uff5e]/g, ch => {
-                            const code = ch.charCodeAt(0) - 0xfee0;
-                            if ((code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 46 || code === 58 || code === 44) {
-                                return String.fromCharCode(code);
-                            }
-                            return ch;
-                        });
+                        const normalized = normalizeFullWidthChars(item.str);
 
                         if (prevEndX !== null && (item.x - prevEndX) > 6 && !lineStr.endsWith(" ") && !normalized.startsWith(" ")) {
                             lineStr += " ";
@@ -487,6 +534,12 @@
                     }
                 }
             }
+
+            // 若讀取不到文字層（例如 iOS 分享選單強制轉成 PDF 圖片），自動啟動 OCR 文字辨識
+            if (allLines.length === 0) {
+                allLines = await extractLinesWithOCR(pdf, statusDiv);
+            }
+
             return allLines;
         }
 
@@ -760,7 +813,7 @@
         }
 
         async function handleGenerateQuiz() {
-            const fileInput = document.getElementById('pdfFile');
+            const fileInput = document.getElementById('pdfFileInput');
             const qCountRaw = document.getElementById('questionCount').value.trim();
             const statusDiv = document.getElementById('status');
             const diagBox = document.getElementById('diagBox');
@@ -770,7 +823,7 @@
             const quizContainer = document.getElementById('quizContainer');
             const statsBar = document.getElementById('statsBar');
 
-            if (!fileInput.files || fileInput.files.length === 0) {
+            if (!fileInput || !fileInput.files || fileInput.files.length === 0) {
                 alert("請先選擇一個 PDF 檔案！");
                 return;
             }
@@ -784,17 +837,17 @@
             }
 
             const file = fileInput.files[0];
-            currentFileName = file.name.replace(/\.pdf$/i, "");
+            currentFileName = file.name.replace(/(\.pdf)+$/i, "");
             generateBtn.disabled = true;
             quizContainer.innerHTML = "";
             statsBar.style.display = "none";
             diagBox.style.display = "none";
-            statusDiv.innerText = "⏳ 正在讀取並解析 PDF 題庫（手機首次載入約需 2～5 秒）...";
+            statusDiv.innerText = "⏳ 正在讀取並解析 PDF 題庫...";
 
             try {
-                const lines = await extractLinesFromPDF(file);
+                const lines = await extractLinesFromPDF(file, statusDiv);
                 if (lines.length === 0) {
-                    throw new Error("PDF 內讀取不到任何文字！\n👉 若你在 iPhone 使用「列印 → 存成 PDF」或「掃描文件」，iOS 會把頁面轉成純圖片而沒有文字層。請改用原本電腦下載的原始 PDF 檔案，或確認 PDF 內的文字可以長按選取複製。");
+                    throw new Error("PDF 內讀取不到任何文字，請確認檔案是否損壞或過於模糊。");
                 }
 
                 const result = parseQuestionsFromLines(lines, currentFileName);
